@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# git msg: write a commit message for your staged changes with an LLM.
+# https://github.com/zips/gitmsg   MIT licensed
+set -euo pipefail
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<'TXT'
+Usage: git msg [options]
+
+Writes a commit message for the staged changes with an LLM: a local model through
+Ollama by default, or any OpenAI-compatible API.
+
+  -c, --commit          commit with the message, opening your editor to check it first
+  -y, --yes             commit with the message without opening the editor
+      --conventional    use Conventional Commits (feat:, fix:, ...)
+      --hint TEXT       tell the model why you made the change
+      --allow-secrets   send the diff even if it looks like it contains a key or password
+      --dry-run         print what would be sent to the model, and send nothing
+      --hook install    fill in the message whenever you run git commit without -m
+      --hook uninstall  remove that hook
+  -h, --help            show this help
+      --version         print the version
+
+Settings come from git config (gitmsg.*) or environment variables (GITMSG_*):
+  gitmsg.url       API address ending in /v1        default http://localhost:11434/v1
+  gitmsg.model     model name                       default llama3.2
+  gitmsg.keyEnv    name of the variable holding the API key, for example OPENAI_API_KEY
+  gitmsg.style     conventional or plain            default plain
+  gitmsg.language  language of the message          default English
+  gitmsg.maxChars  most diff characters sent        default 12000
+TXT
+}
+
+die() { echo "git msg: $*" >&2; exit 1; }
+
+setting() {
+  # git config gitmsg.<name>, then GITMSG_<NAME>, then the default
+  local name=$1 default=$2 env value
+  env="GITMSG_$(printf '%s' "$name" | sed 's/\([a-z]\)\([A-Z]\)/\1_\2/g' | tr '[:lower:]' '[:upper:]')"
+  value=$(git config --get "gitmsg.$name" 2>/dev/null || true)
+  if [[ -z "$value" ]]; then value=${!env:-}; fi
+  printf '%s' "${value:-$default}"
+}
+
+commit=0 yes=0 dry=0 allow_secrets=0 hint="" style="" hook=""
+while (($#)); do
+  case $1 in
+    -c | --commit) commit=1 ;;
+    -y | --yes) commit=1 yes=1 ;;
+    --conventional) style=conventional ;;
+    --hint) [[ $# -ge 2 ]] || die "--hint needs text"; hint=$2; shift ;;
+    --hint=*) hint=${1#*=} ;;
+    --allow-secrets) allow_secrets=1 ;;
+    --dry-run) dry=1 ;;
+    --hook) [[ $# -ge 2 ]] || die "--hook needs install or uninstall"; hook=$2; shift ;;
+    --prepare-commit-msg) hook=run; shift; break ;;
+    -h | --help) usage; exit 0 ;;
+    --version) echo "git msg $VERSION"; exit 0 ;;
+    *) die "unknown option $1 (see git msg --help)" ;;
+  esac
+  shift
+done
+
+git rev-parse --git-dir > /dev/null 2>&1 || die "not inside a git repository"
+
+hook_path() { printf '%s/prepare-commit-msg' "$(git rev-parse --git-path hooks)"; }
+MARKER="# installed by git msg"
+
+case $hook in
+  install)
+    path=$(hook_path)
+    if [[ -e "$path" ]] && ! grep -q "$MARKER" "$path"; then
+      die "$path already exists and is not ours; add this line to it instead: git msg --prepare-commit-msg \"\$@\""
+    fi
+    mkdir -p "$(dirname "$path")"
+    printf '#!/bin/sh\n%s\ngit msg --prepare-commit-msg "$@" || true\n' "$MARKER" > "$path"
+    chmod +x "$path"
+    echo "installed $path: git commit now suggests a message when you don't give one"
+    exit 0 ;;
+  uninstall)
+    path=$(hook_path)
+    if [[ -e "$path" ]] && grep -q "$MARKER" "$path"; then rm "$path"; echo "removed $path"; else echo "no git msg hook to remove"; fi
+    exit 0 ;;
+  run)
+    # Called by git as: prepare-commit-msg <file> [source [sha]]. Only fill in plain commits.
+    message_file=${1:-}
+    [[ -n "$message_file" && -z "${2:-}" ]] || exit 0 ;;
+  "") ;;
+  *) die "--hook takes install or uninstall" ;;
+esac
+
+command -v curl > /dev/null || die "needs curl"
+command -v jq > /dev/null || die "needs jq"
+
+max_chars=$(setting maxChars 12000)
+[[ "$max_chars" =~ ^[0-9]+$ ]] || die "gitmsg.maxChars must be a number"
+
+# Lock files and generated files say little about intent and can be huge.
+excludes=(':(exclude)*.lock' ':(exclude)package-lock.json' ':(exclude)pnpm-lock.yaml' ':(exclude)*.min.js' ':(exclude)*.map')
+stat=$(git diff --cached --stat --no-color)
+[[ -n "$stat" ]] || die "nothing is staged; stage changes with git add first"
+diff=$(git diff --cached --no-color --no-ext-diff --unified=2 -- . "${excludes[@]}")
+
+if ((!allow_secrets)); then
+  secret_pattern='(sk-(ant-|proj-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(password|passwd|secret|api_?key|token)["'\'']?[[:space:]]*[:=][[:space:]]*["'\''][^"'\'' ]{8,})'
+  found=$(printf '%s\n' "$diff" | grep -E '^\+' | grep -oiE "$secret_pattern" | head -3 || true)
+  if [[ -n "$found" ]]; then
+    {
+      echo "git msg: the staged changes seem to contain a secret, so nothing was sent:"
+      printf '%s\n' "$found" | cut -c1-12 | sed 's/^/  /; s/$/.../'
+      echo "Remove it, or run with --allow-secrets if it is not one."
+    } >&2
+    exit 1
+  fi
+fi
+
+truncated=""
+if ((${#diff} > max_chars)); then
+  diff=${diff:0:max_chars}
+  truncated=$'\n[The diff was cut here; the summary above lists every changed file.]'
+fi
+
+style=${style:-$(setting style plain)}
+language=$(setting language English)
+recent=$(git log -n 10 --no-merges --format='- %s' 2>/dev/null || true)
+
+rules="Write a git commit message for the staged changes below, in $language.
+Line 1: a summary of at most 72 characters, in the imperative mood (\"Add\", \"Fix\"), with no period at the end.
+If the change needs explaining, leave a blank line and add a short body that says why, wrapped at 72 characters. Leave the body out for small or obvious changes.
+Describe what the change does for the project, not each line. Do not invent motives that the diff does not show.
+Reply with the message only: no quotes, no code fences, no preamble."
+if [[ "$style" == conventional ]]; then
+  rules+=$'\nUse the Conventional Commits format for line 1: type(optional scope): summary, where type is one of feat, fix, docs, style, refactor, perf, test, build, ci, chore.'
+fi
+if [[ -n "$recent" ]]; then
+  rules+=$'\nMatch the style of the recent commits in this repository:\n'"$recent"
+fi
+[[ -z "$hint" ]] || rules+=$'\nThe author says: '"$hint"
+
+prompt="Files changed:
+$stat
+
+Diff:
+$diff$truncated"
+
+url=$(setting url "http://localhost:11434/v1")
+model=$(setting model "llama3.2")
+key_env=$(setting keyEnv "")
+key=""
+if [[ -n "$key_env" ]]; then
+  [[ "$key_env" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "gitmsg.keyEnv must be the name of an environment variable"
+  key=${!key_env:-}
+  [[ -n "$key" ]] || die "the environment variable $key_env named in gitmsg.keyEnv is not set"
+fi
+
+body=$(jq -n --arg model "$model" --arg system "$rules" --arg user "$prompt" \
+  '{model: $model, temperature: 0.2, stream: false, messages: [{role: "system", content: $system}, {role: "user", content: $user}]}')
+
+if ((dry)); then
+  echo "POST ${url%/}/chat/completions (model $model)"
+  printf '%s\n' "$body" | jq -r '.messages[] | "--- \(.role) ---\n\(.content)"'
+  exit 0
+fi
+
+headers=(-H "Content-Type: application/json")
+[[ -z "$key" ]] || headers+=(-H "Authorization: Bearer $key")
+response_file=$(mktemp)
+trap 'rm -f "$response_file"' EXIT
+status=$(printf '%s' "$body" | curl -sS --max-time "${GITMSG_TIMEOUT:-120}" -o "$response_file" -w '%{http_code}' \
+  "${headers[@]}" --data-binary @- "${url%/}/chat/completions" 2> /dev/null) || {
+  hint_text=""
+  [[ "$url" == *localhost* || "$url" == *127.0.0.1* ]] && hint_text=" Is it running? For Ollama: ollama serve, then ollama pull $model."
+  die "could not reach $url.$hint_text"
+}
+if [[ "$status" != 2* ]]; then
+  detail=$(jq -r '.error.message // .error // empty' "$response_file" 2> /dev/null || true)
+  case $status in
+    401 | 403) detail+=" (check the API key in \$${key_env:-the variable named by gitmsg.keyEnv})" ;;
+    404) detail+=" (check gitmsg.url and gitmsg.model)" ;;
+  esac
+  die "the model server answered $status${detail:+: $detail}"
+fi
+
+message=$(jq -r '.choices[0].message.content // empty' "$response_file" 2> /dev/null || true)
+# Some models wrap the answer in a code fence or quotes, or think out loud first.
+message=$(printf '%s\n' "$message" | sed '/<think>/,/<\/think>/d' | sed '/^```/d' | sed -e 's/^"//' -e 's/"$//' | sed -e '/./,$!d')
+message=$(printf '%s' "$message" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')
+[[ -n "${message//[[:space:]]/}" ]] || die "the model sent back an empty message"
+
+if [[ "$hook" == run ]]; then
+  existing=$(cat "$message_file")
+  printf '%s\n%s' "$message" "$existing" > "$message_file"
+  exit 0
+fi
+
+if ((commit)); then
+  if ((yes)); then
+    git commit -m "$message"
+  else
+    git commit -e -m "$message"
+  fi
+else
+  printf '%s\n' "$message"
+fi
