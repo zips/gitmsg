@@ -26,7 +26,9 @@ start_server() {
   rm -f "$port_file"
   python3 "$BATS_TEST_DIRNAME/fake_server.py" "$port_file" "$log" &
   server_pid=$!
-  for _ in $(seq 1 50); do [[ -s "$port_file" ]] && break; sleep 0.1; done
+  # Python can take several seconds to start on a busy CI machine.
+  for _ in $(seq 1 300); do [[ -s "$port_file" ]] && break; sleep 0.1; done
+  [[ -s "$port_file" ]] || { echo "the stand-in API server did not start" >&2; return 1; }
   git config gitmsg.url "http://127.0.0.1:$(cat "$port_file")/v1"
 }
 
